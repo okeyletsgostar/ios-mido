@@ -59,8 +59,8 @@ index 9fd1cb9..654960e 100644
  	/* Stage 0: white 64x32 band, no stack or page tables needed. */
 -#if defined(TOPAZ_4K)
 +#if defined(VINCE)
-+	/* vince: 1080x2160 packed 24 bpp, stride 3240, buffer at 0x90001000; bottom rows */
-+	MOV64	x0, (0x90001000 + 2128 * 3240)
++	/* vince: 1080x1920 packed 24 bpp, stride 3240, buffer at 0x90001000; bottom rows */
++	MOV64	x0, (0x90001000 + 1888 * 3240)
 +#elif defined(TOPAZ_4K)
  	MOV64	x0, (0x5c000000 + 2368 * 4320)	/* topaz splash framebuffer */
  #else
@@ -106,7 +106,7 @@ index 9fd1cb9..654960e 100644
  	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
  	add		x13, x2, x12, lsl #(TTE_SHIFT)
 +#if defined(VINCE)
-+	mov		x12, #4				/* 8 MB covers 1080x2160x3 = 6.7 MB */
++	mov		x12, #4				/* 8 MB covers 1080x1920x3 = 5.9 MB */
 +#else
  	mov		x12, #6
 +#endif
@@ -124,11 +124,11 @@ index 9429767..89acdcd 100644
 -#if defined(TOPAZ_4K)
 -static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x5c000000;  /* topaz splash */
 +#if defined(VINCE)
-+/* vince: 1080x2160, packed 24 bpp (bytes B,G,R), stride 3240, left lit by LK at 0x90001000 */
++/* vince: 1080x1920, packed 24 bpp (bytes B,G,R), stride 3240, left lit by LK at 0x90001000 */
 +static volatile uint8_t *early_fb = (volatile uint8_t *)(uintptr_t)0x90001000;
 +#define EARLY_BPP 3u
 +#define EARLY_WIDTH 1080u
-+#define EARLY_HEIGHT 2160u
++#define EARLY_HEIGHT 1920u
 +#define EARLY_STRIDE_BYTES 3240u
 +#elif defined(TOPAZ_4K)
 +static volatile uint8_t *early_fb = (volatile uint8_t *)(uintptr_t)0x5c000000;  /* topaz splash */
