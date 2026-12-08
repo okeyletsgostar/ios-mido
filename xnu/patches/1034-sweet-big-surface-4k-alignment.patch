@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] 1034 sweet: big surfaces take 4K alignment so they are not made contiguous
+
+IOBufferMemoryDescriptor::initWithPhysicalMask() sets kIOMemoryPhysicallyContiguous
+whenever the requested alignment is bigger than the page size. SWEET_UPAGE is 16 KiB on
+the 4 KiB-page VINCE kernel, so the ordinary inTaskWithOptions() fallback secretly asked
+for a physically contiguous run of the whole 1125x2436 surface (2744 pages), which never
+exists in 896 MB -> vm_page_find_contiguous found 0 -> kIOReturnNoMemory, no surface for
+SpringBoard. Buffers of 2 MB or more now ask for PAGE_SIZE alignment instead, so the
+pages are ordinary (16 KiB-aligned capacity, 4 KiB-aligned address, as the task map needs).
+---
+ iokit/Kernel/arm/SweetSurface.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -532,7 +532,8 @@
+ 	}
+ 	s->allocSize = (uint32_t)sweet_round_upage((uint64_t)s->bytesPerRow * height);
+ 	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-	    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, SWEET_UPAGE);
++	    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize,
++	    s->allocSize >= (2u << 20) ? (vm_offset_t)PAGE_SIZE : (vm_offset_t)SWEET_UPAGE);
+ 	if (mem == NULL) {
+ 		s->release();
+ 		return NULL;
+@@ -1219,7 +1220,8 @@
+ 			}
+ 			if (mem == NULL) {
+ 				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-				    kIODirectionInOut | kIOMemoryKernelUserShared, take, SWEET_UPAGE);
++				    kIODirectionInOut | kIOMemoryKernelUserShared, take,
++				    take >= (2u << 20) ? (vm_offset_t)PAGE_SIZE : (vm_offset_t)SWEET_UPAGE);
+ 			}
+ 		}
+ 		if (mem == NULL) {
