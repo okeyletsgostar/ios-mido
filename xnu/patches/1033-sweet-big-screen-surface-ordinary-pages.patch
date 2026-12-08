@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <a@b>
+Date: Mon, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] 1033 sweet: the 11 MB screen surface takes ordinary pages, not a
+ contiguous scanout slot
+
+The window server asks for a 1125x2436 surface (11 MB). sweet_scanout_eligible()
+matched it against the scanout geometry, so create() tried a physically contiguous
+allocation (vm_page_find_contiguous): in 896 MB of kernel RAM no run of 2700+ pages
+exists, it returned 0 and the create failed with kIOReturnNoMemory, so SpringBoard
+never got a surface. Surfaces bigger than 8 MB now skip the contiguous slot and fall
+through to the ordinary inTaskWithOptions allocation; the panel is fed by the CPU
+copy present path.
+---
+ iokit/Kernel/arm/SweetSurface.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -151,6 +151,10 @@
+ 	if (!sweet_scanout_enabled || s->bytesPerElement != 4 || s->planeCount > 1 ||
+ 	    s->elementWidth != 1 || s->elementHeight != 1 || s->allocSize > SWEET_SCANOUT_SLOT) {
+ 		return false;
+ 	}
++	/* 1125x2436 (11 MB) never fits a contiguous slot in 896 MB of kernel RAM; use ordinary pages */
++	if (s->allocSize > (8u << 20)) {
++		return false;
++	}
+ 	for (int i = 0; i < 2; i++) {
+ 		if (sweet_scanout_w[i] && s->width == sweet_scanout_w[i] && s->height == sweet_scanout_h[i]) {
