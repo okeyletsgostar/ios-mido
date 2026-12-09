@@ -49,7 +49,7 @@ new file mode 100644
 index 0000000..2a37995
 --- /dev/null
 +++ b/bsd/dev/vince_input.c
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,603 @@
 +/*
 + * VINCE (Redmi 5 Plus, MSM8953) keys and touch screen for SweetHID.cpp.
 + * Adapted from patch 0099-vince-input of https://github.com/arabaci0711-ux/ios-vince
@@ -294,9 +294,9 @@ index 0000000..2a37995
 +
 +/* One START..STOP message: write n bytes of tx, or read n bytes into rx. -4 timeout, -5 too long. */
 +static int
-+qup_msg(int rd, const uint8_t *tx, uint8_t *rx, uint32_t n)
++qup_msg(uint8_t addr, int rd, const uint8_t *tx, uint8_t *rx, uint32_t n)
 +{
-+	uint32_t addr8 = (FTS_ADDR << 1) | (rd ? 1u : 0u);
++	uint32_t addr8 = ((uint32_t)addr << 1) | (rd ? 1u : 0u);
 +	uint32_t ntx = rd ? 2 : n + 1;
 +	uint32_t cfg = CFG_I2C, got = 0;
 +	int r;
@@ -390,11 +390,11 @@ index 0000000..2a37995
 +
 +/* FT5x06: write the 8-bit register pointer, then read n bytes (auto-increment). */
 +static int
-+fts_read(uint8_t reg, uint8_t *buf, uint32_t n)
++fts_read(uint8_t addr, uint8_t reg, uint8_t *buf, uint32_t n)
 +{
-+	int r = qup_msg(0, &reg, NULL, 1);
++	int r = qup_msg(addr, 0, &reg, NULL, 1);
 +	if (!r) {
-+		r = qup_msg(1, NULL, buf, n);
++		r = qup_msg(addr, 1, NULL, buf, n);
 +	}
 +	return r;
 +}
@@ -417,9 +417,17 @@ index 0000000..2a37995
 +{
 +	static const uint8_t blk[4] = {4, 16, 32, 0};
 +
++	/* Diagnostic: pins as plain inputs; a powered bus reads both lines high
++	 * (external pull-ups). Low means the I2C/panel rail is off. */
++	tlmm_cfg(GPIO_SDA, 0, 0, 0, false, false);
++	tlmm_cfg(GPIO_SCL, 0, 0, 0, false, false);
++	tlmm_cfg(GPIO_ATTN, 0, 3, 0, false, false);     /* input, pull-up */
++	in_sleep(&touch_chan, 2);
++	printf("VINCE INPUT: I2C idle SDA=%u SCL=%u ATTN=%u (1=pulled up/powered)\n",
++	    in_rd(tlmm, GPIO_IO(GPIO_SDA)) & 1u, in_rd(tlmm, GPIO_IO(GPIO_SCL)) & 1u,
++	    in_rd(tlmm, GPIO_IO(GPIO_ATTN)) & 1u);
 +	tlmm_cfg(GPIO_SDA, 2, 0, 0, false, false);      /* blsp_i2c3, no pull (board pull-ups), 2 mA */
 +	tlmm_cfg(GPIO_SCL, 2, 0, 0, false, false);
-+	tlmm_cfg(GPIO_ATTN, 0, 3, 0, false, false);     /* input, pull-up */
 +	/* FT5435 reset: hold it low, then release and let the IC boot. */
 +	tlmm_cfg(GPIO_RST, 0, 3, 3, true, false);
 +	in_sleep(&touch_chan, 20);
@@ -483,23 +491,44 @@ index 0000000..2a37995
 +		goto out;
 +	}
 +
-+	/* Identify the IC (FT5x06 chip-id at 0xa3) and prove it answers on the bus. */
++	/* Which touch IC is really on the bus? mido shipped several panels. */
 +	{
-+		uint8_t id = 0, head[8] = {0};
-+		int r = fts_read(0xa3, &id, 1);
-+		if (r && qup_clk_ctl != CLK_CTL_100K) {
-+			printf("VINCE INPUT: FT read at 400 kHz failed %d, retrying at 100 kHz\n", r);
-+			qup_clk_ctl = CLK_CTL_100K;
-+			r = fts_read(0xa3, &id, 1);
++		static const uint8_t addrs[] = {0x38, 0x4b, 0x14, 0x50, 0x5d, 0x20, 0x2a, 0x41, 0x48, 0x0e};
++		uint8_t head[8] = {0};
++		int first_ok = -1;
++		for (unsigned a = 0; a < sizeof(addrs); a++) {
++			uint8_t dummy = 0;
++			int r = fts_read(addrs[a], 0x00, &dummy, 1);
++			printf("VINCE INPUT: probe 0x%02x -> %d (%s)\n", addrs[a], r,
++			    r == 0 ? "ACK" : (r == -2 ? "NACK" : "err"));
++			if (!r && first_ok < 0) {
++				first_ok = addrs[a];
++			}
 +		}
-+		if (r) {
-+			printf("VINCE INPUT: no FocalTech ACK at 0x%02x (err %d); touch off\n",
-+			    FTS_ADDR, r);
++		if (first_ok < 0 && qup_clk_ctl != CLK_CTL_100K) {
++			printf("VINCE INPUT: nothing at 400 kHz; rescanning at 100 kHz\n");
++			qup_clk_ctl = CLK_CTL_100K;
++			for (unsigned a = 0; a < sizeof(addrs); a++) {
++				uint8_t dummy = 0;
++				if (fts_read(addrs[a], 0x00, &dummy, 1) == 0) {
++					printf("VINCE INPUT: +0x%02x ACK at 100 kHz\n", addrs[a]);
++					if (first_ok < 0) {
++						first_ok = addrs[a];
++					}
++				}
++			}
++		}
++		if (first_ok < 0) {
++			printf("VINCE INPUT: no touch IC ACKs on QUP3 (unpowered?); touch off\n");
 +			goto out;
 +		}
-+		int h = fts_read(0x00, head, sizeof(head));
-+		printf("VINCE INPUT: FT5435 chip id %#04x, head %02x %02x %02x %02x %02x %02x %02x %02x (read %d)\n",
-+		    id, head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7], h);
++		if (first_ok != FTS_ADDR) {
++			printf("VINCE INPUT: an IC answers at 0x%02x, not FocalTech 0x38; touch off\n", first_ok);
++			goto out;
++		}
++		int h = fts_read(FTS_ADDR, 0x00, head, sizeof(head));
++		printf("VINCE INPUT: FT5435 head %02x %02x %02x %02x %02x %02x %02x %02x (read %d)\n",
++		    head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7], h);
 +	}
 +	printf("VINCE INPUT: touch on, FocalTech @0x%02x, %d fingers\n",
 +	    FTS_ADDR, VINCE_TOUCH_FINGERS);
@@ -512,7 +541,7 @@ index 0000000..2a37995
 +		}
 +		idle = 0;
 +
-+		int r = fts_read(0x00, frame, sizeof(frame));
++		int r = fts_read(FTS_ADDR, 0x00, frame, sizeof(frame));
 +		if (r) {
 +			if ((errors++ % 100u) == 0) {
 +				printf("VINCE INPUT: touch read error %d (i2c %#x qup %#x)\n", r,
