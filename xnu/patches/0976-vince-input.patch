@@ -46,10 +46,10 @@ index 8b710ec..1a2f411 100644
  
 diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
 new file mode 100644
-index 0000000..2a37995
+index 0000000..2ad829a
 --- /dev/null
 +++ b/bsd/dev/vince_input.c
-@@ -0,0 +1,603 @@
+@@ -0,0 +1,857 @@
 +/*
 + * VINCE (Redmi 5 Plus, MSM8953) keys and touch screen for SweetHID.cpp.
 + * Adapted from patch 0099-vince-input of https://github.com/arabaci0711-ux/ios-vince
@@ -188,6 +188,255 @@ index 0000000..2a37995
 +	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 +	(void)assert_wait_deadline(chan, THREAD_UNINT, deadline);
 +	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* ---- RPM-SMD: vote pm8953_l10 (touch VDD) on ---- */
++
++#define SMEM_PA          0x86300000u
++#define SMEM_SIZE        0x00100000u
++#define SMEM_HEAP_TOC    208u           /* smem_shared: proc_comm[4]+version[32]+heap_info */
++#define SMEM_NUM_ITEMS   498u
++
++#define SMD_SS_OPENING   1u
++#define SMD_SS_OPENED    2u
++#define SMD_HDR_BYTES    20u
++
++#define RPM_SERVICE_REQ  0x00716572u    /* "req" */
++#define RPM_RES_LDOA     0x616f646cu    /* "ldoa" */
++#define RPM_KEY_SWEN     0x6e657773u    /* "swen" */
++#define RPM_KEY_UV       0x00007675u    /* "uv" */
++#define RPM_LDO_L10      10u
++#define RPM_L10_UV       2850000u
++
++#define APCS_IPC_PA      0x0b011000u
++#define APCS_IPC_OFF     0x008u
++
++struct vince_alloc_elm {
++	char name[20];
++	uint32_t cid, type, ref_count;
++};
++
++/* RPM SMD channels are word-access: every flag/index is a full u32 */
++struct vince_half {
++	uint32_t state, fDSR, fCTS, fCD, fRI, fHEAD, fTAIL, fSTATE,
++	    fBLOCKREADINTR, tail, head;
++};
++
++struct vince_shared {
++	struct vince_half ch0, ch1;     /* AP owns ch0, remote owns ch1 */
++};
++
++static vm_offset_t smem_reg, apcs_reg;
++
++static uint32_t
++rpm_rd(vm_offset_t a)
++{
++	uint32_t v = *(volatile uint32_t *)a;
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++rpm_wr(vm_offset_t a, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)a = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++/* SMEM global heap: entry {allocated, offset, size, aux_base}, 16 bytes each */
++static uint32_t
++smem_toc(vm_offset_t base, uint32_t id, uint32_t field)
++{
++	if (id >= SMEM_NUM_ITEMS) {
++		return 0;
++	}
++	return rpm_rd(base + SMEM_HEAP_TOC + id * 16u + field * 4u);
++}
++
++static void
++rpm_kick(void)
++{
++	rpm_wr(apcs_reg + APCS_IPC_OFF, 0x1u);  /* APCS IPC bit 0 -> RPM */
++}
++
++static void
++rpm_ring_write(uint8_t *buf, uint32_t fifo, uint32_t pos,
++    const uint8_t *src, uint32_t n)
++{
++	uint32_t first = fifo - pos;
++	if (first > n) {
++		first = n;
++	}
++	memcpy(buf + pos, src, first);
++	if (n > first) {
++		memcpy(buf, src + first, n - first);
++	}
++}
++
++static bool
++rpm_send_req(struct vince_shared *sh, uint8_t *fifo_buf, uint32_t fifo_size,
++    uint32_t set, uint32_t msgid)
++{
++	uint8_t pkt[SMD_HDR_BYTES + 52];
++	uint32_t *m = (uint32_t *)(pkt + SMD_HDR_BYTES);
++	uint32_t head, tail, avail;
++
++	memset(pkt, 0, sizeof(pkt));
++	*(uint32_t *)pkt = 52;                  /* SMD packet length (RPM payload) */
++
++	/* rpm_request_header{service, len} . rpm_message_header{...} . KVPs */
++	m[0] = RPM_SERVICE_REQ;                 /* service "req" */
++	m[1] = 20u + 24u;                       /* request_len: msg hdr + data */
++	m[2] = msgid;
++	m[3] = set;                             /* 0 active, 1 sleep */
++	m[4] = RPM_RES_LDOA;                    /* resource "ldoa" */
++	m[5] = RPM_LDO_L10;                     /* id 10 */
++	m[6] = 24u;                             /* data_len: two 4-byte KVPs */
++	m[7] = RPM_KEY_UV;                      /* "uv" */
++	m[8] = 4u;
++	m[9] = RPM_L10_UV;                      /* 2.85 V */
++	m[10] = RPM_KEY_SWEN;                   /* "swen" */
++	m[11] = 4u;
++	m[12] = 1u;                             /* enabled */
++
++	head = sh->ch0.head;
++	tail = sh->ch0.tail;                    /* the RPM updates our send tail */
++	if (head < tail) {
++		avail = tail - head - 4u;
++	} else if (tail < 4u) {
++		avail = fifo_size + tail - head - 4u;
++	} else {
++		avail = fifo_size - head;
++	}
++	if (avail < sizeof(pkt)) {
++		printf("VINCE INPUT: RPM fifo full (head %u tail %u)\n", head, tail);
++		return false;
++	}
++	rpm_ring_write(fifo_buf, fifo_size, head, pkt, sizeof(pkt));
++	sh->ch0.head = (head + sizeof(pkt)) % fifo_size;
++	__asm__ volatile("dsb osh" ::: "memory");
++	sh->ch0.fHEAD = 1u;
++	__asm__ volatile("dsb osh" ::: "memory");
++	rpm_kick();
++	return true;
++}
++
++static bool
++rpm_touch_power(void)
++{
++	uint32_t cid = 0, smd_id = 0, fifo_id = 0, i, n, off, rstate;
++	static const uint32_t alloc_id[2] = {13, 266};
++	static const uint32_t base_id[2] = {14, 138};
++	static const uint32_t fifo_base[2] = {338, 202};
++	struct vince_shared *sh;
++	uint8_t *fifo_buf;
++	uint32_t fifo_size, sh_off, fifo_off;
++	bool found = false;
++
++	if (!smem_reg) {
++		smem_reg = ml_io_map(SMEM_PA, SMEM_SIZE);
++		apcs_reg = ml_io_map(APCS_IPC_PA, 0x1000);
++	}
++	if (!smem_reg || !apcs_reg) {
++		printf("VINCE INPUT: RPM mapping failed\n");
++		return false;
++	}
++
++	/* find "rpm_requests" in either SMD allocation table */
++	for (unsigned t = 0; t < 2 && !found; t++) {
++		if (!smem_toc(smem_reg, alloc_id[t], 0)) {
++			continue;
++		}
++		off = smem_toc(smem_reg, alloc_id[t], 1);
++		if (off == 0 || off >= SMEM_SIZE) {
++			continue;
++		}
++		n = smem_toc(smem_reg, alloc_id[t], 2) / 32u;
++		if (n > 512u || off + n * 32u > SMEM_SIZE) {
++			n = (SMEM_SIZE - off) / 32u;
++		}
++		for (i = 0; i < n; i++) {
++			struct vince_alloc_elm *e =
++			    (struct vince_alloc_elm *)(smem_reg + off + i * 32u);
++			if (!e->ref_count) {
++				continue;
++			}
++			if (memcmp(e->name, "rpm_requests", 12) == 0) {
++				cid = e->cid;
++				smd_id = base_id[t];
++				fifo_id = fifo_base[t];
++				found = true;
++				break;
++			}
++		}
++	}
++	if (!found || cid >= 64u) {
++		printf("VINCE INPUT: RPM channel not found in SMEM\n");
++		return false;
++	}
++
++	if (!smem_toc(smem_reg, smd_id + cid, 0) ||
++	    !smem_toc(smem_reg, fifo_id + cid, 0)) {
++		printf("VINCE INPUT: RPM channel items not allocated\n");
++		return false;
++	}
++	sh_off = smem_toc(smem_reg, smd_id + cid, 1);
++	fifo_off = smem_toc(smem_reg, fifo_id + cid, 1);
++	fifo_size = smem_toc(smem_reg, fifo_id + cid, 2) / 2u;
++	if (sh_off + sizeof(struct vince_shared) > SMEM_SIZE ||
++	    fifo_off + fifo_size > SMEM_SIZE || !fifo_size || (fifo_size & 31u)) {
++		printf("VINCE INPUT: RPM layout bad (sh %u fifo %u size %u)\n",
++		    sh_off, fifo_off, fifo_size);
++		return false;
++	}
++	sh = (struct vince_shared *)(smem_reg + sh_off);
++	fifo_buf = (uint8_t *)(smem_reg + fifo_off);
++
++	printf("VINCE INPUT: RPM rpm_requests cid %u state %u/%u fifo %u\n",
++	    cid, sh->ch0.state, sh->ch1.state, fifo_size);
++	if (sh->ch0.state > 6u || sh->ch1.state > 6u) {
++		printf("VINCE INPUT: RPM state garbage; skip\n");
++		return false;
++	}
++
++	/* open: set AP half to OPENING, let the RPM bring its half to OPENED */
++	rstate = sh->ch1.state;
++	if (rstate != SMD_SS_OPENED) {
++		sh->ch1.tail = 0;
++		sh->ch0.head = 0;
++		sh->ch0.fBLOCKREADINTR = 0;
++		__asm__ volatile("dsb osh" ::: "memory");
++		sh->ch0.state = SMD_SS_OPENING;
++		sh->ch0.fSTATE = 1u;
++		__asm__ volatile("dsb osh" ::: "memory");
++		rpm_kick();
++		for (i = 0; i < 200u; i++) {
++			if (sh->ch1.state == SMD_SS_OPENED) {
++				break;
++			}
++			if (sh->ch1.state == SMD_SS_OPENING) {
++				rpm_kick();
++			}
++			in_sleep(&touch_chan, 5);
++		}
++	}
++	sh->ch0.fDSR = sh->ch0.fCTS = sh->ch0.fCD = 1u;
++	sh->ch0.state = SMD_SS_OPENED;
++	sh->ch0.fSTATE = 1u;
++	__asm__ volatile("dsb osh" ::: "memory");
++	rpm_kick();
++	for (i = 0; i < 100u && sh->ch1.state != SMD_SS_OPENED; i++) {
++		in_sleep(&touch_chan, 2);
++	}
++	printf("VINCE INPUT: RPM open %u/%u\n", sh->ch0.state, sh->ch1.state);
++
++	if (!rpm_send_req(sh, fifo_buf, fifo_size, 0u, 0x6d10u) ||
++	    !rpm_send_req(sh, fifo_buf, fifo_size, 1u, 0x6d11u)) {
++		return false;
++	}
++	printf("VINCE INPUT: RPM l10 voted on (uv=%u swen=1)\n", RPM_L10_UV);
++	return true;
 +}
 +
 +/* ---- keys ---- */
@@ -416,6 +665,11 @@ index 0000000..2a37995
 +touch_hw_init(void)
 +{
 +	static const uint8_t blk[4] = {4, 16, 32, 0};
++
++	/* mido boots with pm8953_l10 (touch VDD) off; vote it on via RPM-SMD
++	 * before the panel is reset, otherwise the FT5435 never ACKs. */
++	(void)rpm_touch_power();
++	in_sleep(&touch_chan, 10);
 +
 +	/* Diagnostic: pins as plain inputs; a powered bus reads both lines high
 +	 * (external pull-ups). Low means the I2C/panel rail is off. */
