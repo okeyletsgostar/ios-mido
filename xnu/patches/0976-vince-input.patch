@@ -49,7 +49,7 @@ new file mode 100644
 index 0000000..2a37995
 --- /dev/null
 +++ b/bsd/dev/vince_input.c
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,574 @@
 +/*
 + * VINCE (Redmi 5 Plus, MSM8953) keys and touch screen for SweetHID.cpp.
 + * Adapted from patch 0099-vince-input of https://github.com/arabaci0711-ux/ios-vince
@@ -63,16 +63,17 @@ index 0000000..2a37995
 + * (EE 0, read only); volume up = TLMM GPIO 85 (input, pull-up, active low,
 + * set up by LK).
 + *
-+ * Touch: Synaptics TD4310 TDDI, RMI4 over I2C at 0x20 on BLSP1 QUP3. LK
-+ * leaves it alone (clock off, pins plain GPIO, held in reset by GPIO 64's
-+ * pull-down), so the thread sets pins, reset, clock and the QUP up itself.
-+ * The QUP is polled in FIFO mode with v1 tags (Linux i2c-qup.c v1 path),
-+ * one START..STOP transaction per message. Reports: F01 interrupt status,
-+ * then F12 data1 (8 bytes per finger: type, x, y, z, wx, wy) for the first
-+ * VINCE_TOUCH_FINGERS fingers; the 32-byte input FIFO limits one read to 4.
-+ * Coordinates are panel pixels (1080x2160). Proven first in the shim
-+ * (vince-bringup/shim/touch.c). The only controller writes are the RMI4
-+ * page select (0xFF).
++ * Touch: FocalTech FT5435 (FT5x06 family), I2C at 0x38 on BLSP1 QUP3
++ * (mido, Redmi Note 4). LK may leave it configured, but the thread re-sets
++ * pins, reset, clock and the QUP so the driver is self-contained. The QUP is
++ * polled in FIFO mode with v1 tags (Linux i2c-qup.c v1 path), one
++ * START..STOP transaction per message: write the 8-bit register pointer,
++ * then read. The touch report is read from register 0: byte 2 holds the
++ * finger count, records start at byte 3 (6 bytes each: xh/event, xl,
++ * yh/id, yl, weight, area). The 32-byte input FIFO caps a read at 4 records
++ * (3 + 6*4 = 27 bytes). Raw X/Y are panel pixels (1080x1920); Y is scaled to
++ * the 1080x2160 digitizer space SweetHIDTouch expects (the framebuffer
++ * presents a 1125x2436 surface on the 1080x1920 panel).
 + *
 + * Boot-args: vincekeys=0 / vincetouch=0 turn a source off.
 + */
@@ -152,13 +153,15 @@ index 0000000..2a37995
 +#define CLK_CTL_400K    0xe031cu                /* 19.2 MHz XO, Linux's fast-mode divider */
 +#define CLK_CTL_100K    0x35du                  /* what the shim proved */
 +
-+#define RMI_ADDR        0x20
++#define FTS_ADDR        0x38
 +#define VINCE_TOUCH_FINGERS 4
++#define FTS_FRAME_BYTES (3 + 6 * VINCE_TOUCH_FINGERS)   /* 27: fits the 32-byte RX FIFO */
++#define FTS_PANEL_MAX_Y 1920
++#define FTS_DIGI_MAX_Y  2159                            /* 1080x2160 digitizer space, clamped */
 +#define TOUCH_POLL_MS   8
 +
 +static vm_offset_t spmi_core, spmi_cnfg, spmi_obs, tlmm, gcc, qup;
 +static uint32_t qup_in_fifo, qup_out_fifo, qup_clk_ctl = CLK_CTL_400K;
-+static int rmi_page = -1;
 +static bool input_started;
 +static int keys_chan, touch_chan;
 +
@@ -293,7 +296,7 @@ index 0000000..2a37995
 +static int
 +qup_msg(int rd, const uint8_t *tx, uint8_t *rx, uint32_t n)
 +{
-+	uint32_t addr8 = (RMI_ADDR << 1) | (rd ? 1u : 0u);
++	uint32_t addr8 = (FTS_ADDR << 1) | (rd ? 1u : 0u);
 +	uint32_t ntx = rd ? 2 : n + 1;
 +	uint32_t cfg = CFG_I2C, got = 0;
 +	int r;
@@ -385,24 +388,13 @@ index 0000000..2a37995
 +	return r;
 +}
 +
++/* FT5x06: write the 8-bit register pointer, then read n bytes (auto-increment). */
 +static int
-+rmi_read(uint16_t reg, uint8_t *buf, uint32_t n)
++fts_read(uint8_t reg, uint8_t *buf, uint32_t n)
 +{
-+	uint8_t a = (uint8_t)reg;
-+	int r = 0;
-+	if ((int)(reg >> 8) != rmi_page) {
-+		uint8_t sel[2] = {0xff, (uint8_t)(reg >> 8)};
-+		r = qup_msg(0, sel, NULL, 2);
-+		rmi_page = r ? -1 : (int)(reg >> 8);
-+	}
-+	if (!r) {
-+		r = qup_msg(0, &a, NULL, 1);
-+	}
++	int r = qup_msg(0, &reg, NULL, 1);
 +	if (!r) {
 +		r = qup_msg(1, NULL, buf, n);
-+	}
-+	if (r) {
-+		rmi_page = -1;
 +	}
 +	return r;
 +}
@@ -428,8 +420,11 @@ index 0000000..2a37995
 +	tlmm_cfg(GPIO_SDA, 2, 0, 0, false, false);      /* blsp_i2c3, no pull (board pull-ups), 2 mA */
 +	tlmm_cfg(GPIO_SCL, 2, 0, 0, false, false);
 +	tlmm_cfg(GPIO_ATTN, 0, 3, 0, false, false);     /* input, pull-up */
-+	tlmm_cfg(GPIO_RST, 0, 3, 3, true, true);        /* out of reset */
-+	in_sleep(&touch_chan, 200);
++	/* FT5435 reset: hold it low, then release and let the IC boot. */
++	tlmm_cfg(GPIO_RST, 0, 3, 3, true, false);
++	in_sleep(&touch_chan, 20);
++	tlmm_cfg(GPIO_RST, 0, 3, 3, true, true);
++	in_sleep(&touch_chan, 300);
 +
 +	if (in_rd(gcc, 0x20) & 0x80000000u) {
 +		in_wr(gcc, 0x04, 0);                    /* source XO, divider bypass */
@@ -476,67 +471,48 @@ index 0000000..2a37995
 +static void
 +touch_thread(void *arg, wait_result_t result)
 +{
-+	uint16_t f01_data = 0, f12_data = 0;
-+	uint8_t f12_mask = 0, bit = 0, d[VINCE_TOUCH_FINGERS * 8];
-+	unsigned errors = 0, idle = 0;
++	uint8_t frame[FTS_FRAME_BYTES];
++	int last_x[VINCE_TOUCH_FINGERS] = {0};
++	int last_y[VINCE_TOUCH_FINGERS] = {0};
++	bool last_down[VINCE_TOUCH_FINGERS] = {false};
++	unsigned errors = 0, idle = 0, frames = 0;
 +	(void)arg;
 +	(void)result;
 +
 +	if (!touch_hw_init()) {
 +		goto out;
 +	}
-+	/* Page 0 PDT, top down; interrupt bits are given out in this order. */
-+	for (int a = 0xe9; a >= 0x0a; a -= 6) {
-+		uint8_t e[6];
-+		int r = rmi_read((uint16_t)a, e, 6);
-+		if (r && a == 0xe9 && qup_clk_ctl != CLK_CTL_100K) {
-+			printf("VINCE INPUT: RMI4 read at 400 kHz failed %d, retrying at 100 kHz\n", r);
++
++	/* Identify the IC (FT5x06 chip-id at 0xa3) and prove it answers on the bus. */
++	{
++		uint8_t id = 0, head[8] = {0};
++		int r = fts_read(0xa3, &id, 1);
++		if (r && qup_clk_ctl != CLK_CTL_100K) {
++			printf("VINCE INPUT: FT read at 400 kHz failed %d, retrying at 100 kHz\n", r);
 +			qup_clk_ctl = CLK_CTL_100K;
-+			r = rmi_read((uint16_t)a, e, 6);
++			r = fts_read(0xa3, &id, 1);
 +		}
 +		if (r) {
-+			printf("VINCE INPUT: RMI4 PDT read at %#x failed %d\n", a, r);
++			printf("VINCE INPUT: no FocalTech ACK at 0x%02x (err %d); touch off\n",
++			    FTS_ADDR, r);
 +			goto out;
 +		}
-+		if (e[5] == 0 || e[5] == 0xff) {
-+			break;
-+		}
-+		if (e[5] == 0x01) {
-+			f01_data = e[3];
-+		} else if (e[5] == 0x12) {
-+			f12_data = e[3];
-+			f12_mask = (uint8_t)(((1u << (e[4] & 7u)) - 1u) << bit);
-+		}
-+		printf("VINCE INPUT: RMI4 F%02x query %#x ctrl %#x data %#x irqs %u\n",
-+		    e[5], e[0], e[2], e[3], e[4] & 7u);
-+		bit = (uint8_t)(bit + (e[4] & 7u));
++		int h = fts_read(0x00, head, sizeof(head));
++		printf("VINCE INPUT: FT5435 chip id %#04x, head %02x %02x %02x %02x %02x %02x %02x %02x (read %d)\n",
++		    id, head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7], h);
 +	}
-+	if (!f01_data && !f12_data) {
-+		printf("VINCE INPUT: no RMI4 F01/F12; touch off\n");
-+		goto out;
-+	}
-+	printf("VINCE INPUT: touch on, F12 data %#x irq mask %#x, %d fingers\n",
-+	    f12_data, f12_mask, VINCE_TOUCH_FINGERS);
++	printf("VINCE INPUT: touch on, FocalTech @0x%02x, %d fingers\n",
++	    FTS_ADDR, VINCE_TOUCH_FINGERS);
 +
 +	for (;;) {
-+		/* the attention line (low) says a report is waiting; check anyway every ~100 ms */
-+		if ((in_rd(tlmm, GPIO_IO(GPIO_ATTN)) & 1u) && ++idle < 12) {
++		/* The attention line goes low when a report is ready; still poll periodically. */
++		if ((in_rd(tlmm, GPIO_IO(GPIO_ATTN)) & 1u) && ++idle < 2) {
 +			in_sleep(&touch_chan, TOUCH_POLL_MS);
 +			continue;
 +		}
 +		idle = 0;
-+		uint8_t irq = 0;
-+		int r = rmi_read((uint16_t)(f01_data + 1), &irq, 1);  /* reading acks the controller */
-+		if (!r && (irq & f12_mask)) {
-+			r = rmi_read(f12_data, d, sizeof(d));
-+			if (!r) {
-+				for (int i = 0; i < VINCE_TOUCH_FINGERS; i++) {
-+					const uint8_t *p = d + 8 * i;
-+					int down = p[0] == 1 || p[0] == 2;     /* finger, stylus */
-+					sweet_hid_touch(i, down, p[1] | p[2] << 8, p[3] | p[4] << 8);
-+				}
-+			}
-+		}
++
++		int r = fts_read(0x00, frame, sizeof(frame));
 +		if (r) {
 +			if ((errors++ % 100u) == 0) {
 +				printf("VINCE INPUT: touch read error %d (i2c %#x qup %#x)\n", r,
@@ -544,10 +520,59 @@ index 0000000..2a37995
 +			}
 +			if (errors == 5) {
 +				touch_release_all();
++				for (int i = 0; i < VINCE_TOUCH_FINGERS; i++) {
++					last_down[i] = false;
++				}
 +			}
-+		} else {
-+			errors = 0;
++			in_sleep(&touch_chan, TOUCH_POLL_MS);
++			continue;
 +		}
++		errors = 0;
++
++		unsigned n = frame[2] & 0x0fu;          /* TD_STATUS: number of touch points */
++		if (n > VINCE_TOUCH_FINGERS) {
++			n = VINCE_TOUCH_FINGERS;
++		}
++		bool down_now[VINCE_TOUCH_FINGERS] = {false};
++		int cx[VINCE_TOUCH_FINGERS] = {0}, cy[VINCE_TOUCH_FINGERS] = {0};
++		for (unsigned i = 0; i < n; i++) {
++			const uint8_t *p = frame + 3u + 6u * i;
++			unsigned id = (p[2] >> 4) & 0x0fu;
++			if (id >= VINCE_TOUCH_FINGERS) {
++				continue;
++			}
++			/* event = top 2 bits of the X-high byte: 0/2 = down/contact, 1 = up */
++			if ((p[0] >> 6) == 1u) {
++				continue;
++			}
++			int px = ((int)(p[0] & 0x0fu) << 8) | p[1];
++			int py = ((int)(p[2] & 0x0fu) << 8) | p[3];
++			int sy = py * (FTS_DIGI_MAX_Y + 1) / FTS_PANEL_MAX_Y;   /* 1080x1920 -> 1080x2160 */
++			if (sy > FTS_DIGI_MAX_Y) {
++				sy = FTS_DIGI_MAX_Y;
++			}
++			cx[id] = px;
++			cy[id] = sy;
++			down_now[id] = true;
++		}
++		for (int id = 0; id < VINCE_TOUCH_FINGERS; id++) {
++			if (down_now[id]) {
++				if (!last_down[id] || cx[id] != last_x[id] || cy[id] != last_y[id]) {
++					sweet_hid_touch(id, 1, cx[id], cy[id]);
++				}
++				last_down[id] = true;
++				last_x[id] = cx[id];
++				last_y[id] = cy[id];
++			} else if (last_down[id]) {
++				sweet_hid_touch(id, 0, last_x[id], last_y[id]);
++				last_down[id] = false;
++			}
++		}
++		if (frames < 3 && n) {
++			printf("VINCE INPUT: touch frame n=%u px=%d py=%d raw %02x %02x %02x %02x\n",
++			    n, cx[0], cy[0], frame[3], frame[4], frame[5], frame[6]);
++		}
++		frames++;
 +		in_sleep(&touch_chan, TOUCH_POLL_MS);
 +	}
 +out:
